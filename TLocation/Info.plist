@@ -15,6 +15,15 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>TLocation needs local network access to receive live GPS coordinates from your iPhone personal hotspot.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_tlocation._tcp</string>

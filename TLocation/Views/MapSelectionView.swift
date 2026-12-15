@@ -180,6 +180,91 @@ final class LocationSearchCompleter: NSObject, ObservableObject, MKLocalSearchCo
     }
 }
 
+// MARK: - Hotspot GPS Bridge
+
+private struct HotspotGPSPayload: Decodable {
+    let lat: Double
+    let lon: Double
+    let accuracy: Double?
+    let speed: Double?
+    let course: Double?
+    let timestamp: TimeInterval?
+}
+
+@MainActor
+private final class HotspotGPSBridge: ObservableObject {
+    @Published var isFollowing = false
+    @Published var statusText = ""
+
+    private var pollTask: Task<Void, Never>?
+    private let session: URLSession
+
+    init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 2.0
+        config.waitsForConnectivity = false
+        self.session = URLSession(configuration: config)
+    }
+
+    func start(host: String = "172.20.10.1", port: Int = 8766, onCoordinate: @escaping (CLLocationCoordinate2D, HotspotGPSPayload) -> Void) {
+        stop()
+        isFollowing = true
+        statusText = "連線 iPhone GPS 中…"
+
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = host
+        components.port = port
+        components.path = "/gps"
+        guard let url = components.url else {
+            statusText = "無效的熱點位址"
+            isFollowing = false
+            return
+        }
+
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isFollowing else { break }
+                do {
+                    let (data, response) = try await self.session.data(from: url)
+                    if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                        let payload = try JSONDecoder().decode(HotspotGPSPayload.self, from: data)
+                        if let acc = payload.accuracy, acc >= 0, !(payload.lat == 0 && payload.lon == 0) {
+                            let coord = CLLocationCoordinate2D(latitude: payload.lat, longitude: payload.lon)
+                            if CLLocationCoordinate2DIsValid(coord) {
+                                let speedKmh = max(0, (payload.speed ?? -1)) * 3.6
+                                if (payload.speed ?? -1) >= 0 {
+                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm · %.0f km/h)", acc, speedKmh)
+                                } else {
+                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm)", acc)
+                                }
+                                onCoordinate(coord, payload)
+                            }
+                        } else {
+                            self.statusText = "已連上 iPhone，等待衛星定位…"
+                        }
+                    } else {
+                        self.statusText = "iPhone 回應異常，重試中…"
+                    }
+                } catch is CancellationError {
+                    break
+                } catch {
+                    self.statusText = "無法連上 iPhone（請確認熱點與發送端已開）"
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+        isFollowing = false
+        statusText = ""
+    }
+}
+
 /// Circular glass/material backing for the floating map buttons. Uses iOS 26's
 /// Liquid Glass when available and falls back to `.ultraThinMaterial` on iOS 17.4+.
 private struct FloatingCircleBackground: ViewModifier {
@@ -479,6 +564,8 @@ struct LocationSimulationView: View {
 
     // Current location
     @StateObject private var currentLocationProvider = CurrentLocationProvider()
+    @StateObject private var hotspotBridge = HotspotGPSBridge()
+    @State private var isHotspotSendInFlight = false
     /// Guards the one-shot launch centring below so it runs once per app
     /// launch, not every time this view's `.onAppear` fires (e.g. after the
     /// Settings sheet, presented from this same view, is dismissed).
@@ -1211,6 +1298,7 @@ struct LocationSimulationView: View {
             // Balances the `startTracking()` above: no GPS runs while the map
             // is off screen.
             currentLocationProvider.stopTracking()
+            hotspotBridge.stop()
             stopResendLoop()
             if backgroundTaskID != .invalid {
                 BackgroundLocationManager.shared.requestStop()
@@ -1257,7 +1345,12 @@ struct LocationSimulationView: View {
     /// actions that are about the *simulation* rather than about the pin.
     @ViewBuilder
     private var pinControls: some View {
-        if let statusMessage {
+        if hotspotBridge.isFollowing, !hotspotBridge.statusText.isEmpty {
+            Text(hotspotBridge.statusText)
+                .font(.caption)
+                .foregroundStyle(.green)
+                .multilineTextAlignment(.center)
+        } else if let statusMessage {
             Text(statusMessage)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -1265,19 +1358,39 @@ struct LocationSimulationView: View {
                 .transition(.opacity)
         }
 
-        if coordinate != nil {
-            HStack(spacing: 12) {
-                Button("Stop") { clear() }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(!pairingExists || isBusy || !hasActiveSimulation)
+        HStack(spacing: 10) {
+            if hotspotBridge.isFollowing {
+                Button("停止跟隨 iPhone") {
+                    stopHotspotFollow()
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .disabled(!pairingExists || isBusy)
+            } else {
+                if coordinate != nil {
+                    Button("Stop") { clear() }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .disabled(!pairingExists || isBusy || !hasActiveSimulation)
 
-                Button("Simulate Location", action: simulate)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!pairingExists || isBusy)
+                    Button("Simulate Location", action: simulate)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!pairingExists || isBusy)
+                }
+
+                Button {
+                    startHotspotFollow()
+                } label: {
+                    Label("跟隨 iPhone GPS", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(!pairingExists || isBusy)
             }
-        } else if statusMessage == nil {
-            Text("Tap map to drop pin")
+        }
+
+        if !hotspotBridge.isFollowing && coordinate == nil && statusMessage == nil {
+            Text("點地圖插旗，或直接「跟隨 iPhone GPS」")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -1348,6 +1461,7 @@ struct LocationSimulationView: View {
 
     private func simulate(at target: CLLocationCoordinate2D?) {
         guard pairingExists, let coord = target, !isBusy else { return }
+        hotspotBridge.stop()
         coordinate = coord
         runLocationCommand(
             errorTitle: String(localized: "Simulation Failed"),
@@ -1360,6 +1474,43 @@ struct LocationSimulationView: View {
             startResendLoop(with: coord)
             BackgroundLocationManager.shared.requestStart()
         }
+    }
+
+    private func startHotspotFollow() {
+        guard pairingExists, !isBusy else { return }
+        stopResendLoop()
+        let generation = ResendGeneration.invalidate()
+        LocationSimulationSession.setMaintained(true)
+        beginBackgroundTask()
+        BackgroundLocationManager.shared.requestStart()
+
+        hotspotBridge.start { coord, _ in
+            self.coordinate = coord
+            self.simulatedCoordinate = coord
+            guard !self.isHotspotSendInFlight else { return }
+            self.isHotspotSendInFlight = true
+            LocationSimulationCommandQueue.shared.async {
+                guard ResendGeneration.isCurrent(generation) else {
+                    DispatchQueue.main.async { self.isHotspotSendInFlight = false }
+                    return
+                }
+                let code = self.locationUpdateCode(for: coord)
+                let outcome = ResendGeneration.record(
+                    code: code,
+                    for: generation,
+                    limit: Self.resendFailureLimit
+                )
+                DispatchQueue.main.async {
+                    self.isHotspotSendInFlight = false
+                    self.handleResendResult(code, generation: generation, outcome: outcome)
+                }
+            }
+        }
+    }
+
+    private func stopHotspotFollow() {
+        hotspotBridge.stop()
+        clear()
     }
 
     private func runLocationCommand(
