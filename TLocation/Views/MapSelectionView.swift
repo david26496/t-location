@@ -195,6 +195,7 @@ private struct HotspotGPSPayload: Decodable {
 private final class HotspotGPSBridge: ObservableObject {
     @Published var isFollowing = false
     @Published var statusText = ""
+    var leadCompensationEnabled = true
 
     private var pollTask: Task<Void, Never>?
     private let session: URLSession
@@ -205,6 +206,38 @@ private final class HotspotGPSBridge: ObservableObject {
         config.timeoutIntervalForResource = 2.0
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
+    }
+
+    private func extrapolatedCoordinate(
+        from base: CLLocationCoordinate2D,
+        payload: HotspotGPSPayload,
+        elapsedSinceFix: TimeInterval
+    ) -> (CLLocationCoordinate2D, Bool) {
+        guard leadCompensationEnabled,
+              let speed = payload.speed, speed >= 1.5,
+              let course = payload.course, course >= 0, course <= 360,
+              let acc = payload.accuracy, acc >= 0, acc <= 25.0 else {
+            return (base, false)
+        }
+
+        // Compensate pipeline latency (~0.45s) plus elapsed time between 1Hz GPS fixes,
+        // strictly capped at 0.90s to avoid overshooting on sudden stops or sharp turns.
+        let lookahead = min(max(0, elapsedSinceFix) + 0.45, 0.90)
+        let distance = speed * lookahead
+        let courseRad = course * .pi / 180.0
+        let metersPerDegLat = 111_320.0
+        let dLat = (distance * cos(courseRad)) / metersPerDegLat
+        let metersPerDegLon = metersPerDegLat * cos(base.latitude * .pi / 180.0)
+        let dLon = abs(metersPerDegLon) > 1e-6 ? (distance * sin(courseRad)) / metersPerDegLon : 0
+
+        let projected = CLLocationCoordinate2D(
+            latitude: base.latitude + dLat,
+            longitude: base.longitude + dLon
+        )
+        if CLLocationCoordinate2DIsValid(projected) {
+            return (projected, true)
+        }
+        return (base, false)
     }
 
     func start(host: String = "172.20.10.1", port: Int = 8766, onCoordinate: @escaping (CLLocationCoordinate2D, HotspotGPSPayload) -> Void) {
@@ -224,6 +257,9 @@ private final class HotspotGPSBridge: ObservableObject {
         }
 
         pollTask = Task { [weak self] in
+            var lastFixCoord: CLLocationCoordinate2D?
+            var lastFixTimestamp: TimeInterval?
+            var lastFixLocalTime = Date()
             var lastSentCoord: CLLocationCoordinate2D?
             var lastSentTime = Date.distantPast
             while !Task.isCancelled {
@@ -233,22 +269,40 @@ private final class HotspotGPSBridge: ObservableObject {
                     if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                         let payload = try JSONDecoder().decode(HotspotGPSPayload.self, from: data)
                         if let acc = payload.accuracy, acc >= 0, !(payload.lat == 0 && payload.lon == 0) {
-                            let coord = CLLocationCoordinate2D(latitude: payload.lat, longitude: payload.lon)
-                            if CLLocationCoordinate2DIsValid(coord) {
-                                let speedKmh = max(0, (payload.speed ?? -1)) * 3.6
-                                if (payload.speed ?? -1) >= 0 {
-                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm · %.0f km/h)", acc, speedKmh)
-                                } else {
-                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm)", acc)
-                                }
-                                let moved = lastSentCoord == nil ||
-                                    lastSentCoord!.latitude != coord.latitude ||
-                                    lastSentCoord!.longitude != coord.longitude
+                            let baseCoord = CLLocationCoordinate2D(latitude: payload.lat, longitude: payload.lon)
+                            if CLLocationCoordinate2DIsValid(baseCoord) {
                                 let now = Date()
+                                let isNewFix = lastFixCoord == nil ||
+                                    lastFixCoord!.latitude != baseCoord.latitude ||
+                                    lastFixCoord!.longitude != baseCoord.longitude ||
+                                    (payload.timestamp != nil && payload.timestamp != lastFixTimestamp)
+                                if isNewFix {
+                                    lastFixCoord = baseCoord
+                                    lastFixTimestamp = payload.timestamp
+                                    lastFixLocalTime = now
+                                }
+
+                                let (targetCoord, didCompensate) = self.extrapolatedCoordinate(
+                                    from: baseCoord,
+                                    payload: payload,
+                                    elapsedSinceFix: now.timeIntervalSince(lastFixLocalTime)
+                                )
+
+                                let speedKmh = max(0, (payload.speed ?? -1)) * 3.6
+                                let compTag = didCompensate ? " · 超前補償" : ""
+                                if (payload.speed ?? -1) >= 0 {
+                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm · %.0f km/h%@)", acc, speedKmh, compTag)
+                                } else {
+                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm%@)", acc, compTag)
+                                }
+
+                                let moved = lastSentCoord == nil ||
+                                    abs(lastSentCoord!.latitude - targetCoord.latitude) > 1e-7 ||
+                                    abs(lastSentCoord!.longitude - targetCoord.longitude) > 1e-7
                                 if moved || now.timeIntervalSince(lastSentTime) >= 2.0 {
-                                    lastSentCoord = coord
+                                    lastSentCoord = targetCoord
                                     lastSentTime = now
-                                    onCoordinate(coord, payload)
+                                    onCoordinate(targetCoord, payload)
                                 }
                             }
                         } else {
@@ -262,7 +316,7 @@ private final class HotspotGPSBridge: ObservableObject {
                 } catch {
                     self.statusText = "無法連上 iPhone（請確認熱點與發送端已開）"
                 }
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }
     }
@@ -521,6 +575,7 @@ struct LocationSimulationView: View {
     /// resending the exact same fix every time. Off by default; see
     /// `jitteredCoordinate(around:)` and `startResendLoop(with:)`.
     @AppStorage("naturalGPSDrift") private var naturalGPSDrift = false
+    @AppStorage("hotspotLeadCompensation") private var hotspotLeadCompensation = true
 
     @State private var coordinate: CLLocationCoordinate2D?
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
@@ -1376,6 +1431,18 @@ struct LocationSimulationView: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .disabled(!pairingExists || isBusy)
+
+                Button {
+                    hotspotLeadCompensation.toggle()
+                    hotspotBridge.leadCompensationEnabled = hotspotLeadCompensation
+                } label: {
+                    Label(
+                        hotspotLeadCompensation ? "超前補償：開" : "超前補償：關",
+                        systemImage: hotspotLeadCompensation ? "bolt.fill" : "bolt.slash"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .tint(hotspotLeadCompensation ? .blue : .secondary)
             } else {
                 if coordinate != nil {
                     Button("Stop") { clear() }
@@ -1489,6 +1556,7 @@ struct LocationSimulationView: View {
     private func startHotspotFollow() {
         guard pairingExists, !isBusy else { return }
         stopResendLoop()
+        hotspotBridge.leadCompensationEnabled = hotspotLeadCompensation
         let generation = ResendGeneration.invalidate()
         LocationSimulationSession.setMaintained(true)
         beginBackgroundTask()
