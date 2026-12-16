@@ -224,6 +224,8 @@ private final class HotspotGPSBridge: ObservableObject {
         }
 
         pollTask = Task { [weak self] in
+            var lastSentCoord: CLLocationCoordinate2D?
+            var lastSentTime = Date.distantPast
             while !Task.isCancelled {
                 guard let self, self.isFollowing else { break }
                 do {
@@ -239,7 +241,15 @@ private final class HotspotGPSBridge: ObservableObject {
                                 } else {
                                     self.statusText = String(format: "已同步 iPhone GPS (±%.0fm)", acc)
                                 }
-                                onCoordinate(coord, payload)
+                                let moved = lastSentCoord == nil ||
+                                    lastSentCoord!.latitude != coord.latitude ||
+                                    lastSentCoord!.longitude != coord.longitude
+                                let now = Date()
+                                if moved || now.timeIntervalSince(lastSentTime) >= 2.0 {
+                                    lastSentCoord = coord
+                                    lastSentTime = now
+                                    onCoordinate(coord, payload)
+                                }
                             }
                         } else {
                             self.statusText = "已連上 iPhone，等待衛星定位…"
@@ -252,7 +262,7 @@ private final class HotspotGPSBridge: ObservableObject {
                 } catch {
                     self.statusText = "無法連上 iPhone（請確認熱點與發送端已開）"
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
             }
         }
     }
