@@ -30,6 +30,9 @@ extension Notification.Name {
     /// must re-check `LocationSimulationSession` rather than trust the edge: one
     /// half can retract while the other is still set.
     static let locationSimulationSessionEnded = Notification.Name("vn.truongkma.tlocation.locationSimulationSessionEnded")
+
+    /// 當發送端 256-bit 配對金鑰新增或解除時發送。
+    static let hotspotPairingDidChange = Notification.Name("vn.truongkma.tlocation.hotspotPairingDidChange")
 }
 
 enum LocationSimulationRequest {

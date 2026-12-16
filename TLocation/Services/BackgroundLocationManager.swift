@@ -65,6 +65,30 @@ final class BackgroundLocationManager: NSObject, ObservableObject, CLLocationMan
         }
     }
 
+    /// 供「跟隨 iPhone GPS」等背景導航情境在畫面明確提示授權與保活條件，
+    /// 不覆蓋使用者偏好，僅依目前設定與授權回傳可讀狀態與建議動作。
+    var keepAliveSettingEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "keepAliveLocation")
+    }
+
+    var followBackgroundConditionSummary: (isOptimal: Bool, message: String, needsAlwaysPrompt: Bool) {
+        if !keepAliveSettingEnabled {
+            return (false, "「背景位置」設定目前為關閉，切至 Google Maps / Apple 地圖後系統可能暫停同步。", false)
+        }
+        switch authorizationStatus {
+        case .authorizedAlways:
+            return (true, "背景追蹤條件完整（永遠允許 + 背景位置已開）", false)
+        case .authorizedWhenInUse:
+            return (false, "目前定位權限為「使用期間」，切至地圖背景運作需實測確認或於設定改為「永遠允許」。", true)
+        case .notDetermined:
+            return (false, "尚未授權定位權限，建議允許位置存取以支援背景跟隨。", true)
+        case .denied, .restricted:
+            return (false, "定位權限已拒絕或受限，切至地圖後可能無法背景保活。", true)
+        @unknown default:
+            return (false, "未知定位授權狀態。", true)
+        }
+    }
+
     func requestStop() {
         activityCount = max(activityCount - 1, 0)
         if activityCount == 0 {

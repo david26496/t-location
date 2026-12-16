@@ -24,6 +24,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TLocation needs local network access to receive live GPS coordinates from your iPhone personal hotspot.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>TLocation needs camera access to scan the pairing QR code shown on your iPhone.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_tlocation._tcp</string>

@@ -526,9 +526,35 @@ struct RootView: View {
             confirmSimulatedLocation(from: url)
         case "clear-location", "stop-location":
             pendingLocationAction = .clear
+        case "pair":
+            importHotspotPairing(from: url)
         default:
             break
         }
+    }
+
+    private func importHotspotPairing(from url: URL) {
+        guard let credential = HotspotPairingCredential.parse(pairingURLString: url.absoluteString) else {
+            showAlert(
+                title: String(localized: "無效的配對連結"),
+                message: String(localized: "無法解析配對金鑰，請確認是從最新版 HotspotGPSSender 產生的配對碼。"),
+                showOk: true
+            )
+            return
+        }
+        guard HotspotPairingStore.save(credential) else {
+            showAlert(
+                title: String(localized: "配對儲存失敗"),
+                message: String(localized: "無法將 256-bit 金鑰寫入系統鑰匙圈。"),
+                showOk: true
+            )
+            return
+        }
+        showAlert(
+            title: String(localized: "熱點 GPS 配對完成"),
+            message: String(localized: "已配對「\(credential.deviceName)」（ID: \(credential.keyID)），現在可直接於地圖啟用「跟隨 iPhone GPS」。"),
+            showOk: true
+        )
     }
 
     private func confirmSimulatedLocation(from url: URL) {

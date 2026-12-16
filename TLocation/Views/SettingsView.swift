@@ -84,6 +84,12 @@ struct SettingsView: View {
     /// of an already-active simulation, never the initial "Simulate Location"
     /// call, the pin, or anything else shown on screen.
     @AppStorage("naturalGPSDrift") private var naturalGPSDrift = false
+    @AppStorage(UserDefaults.Keys.hotspotTransportMode) private var hotspotTransportMode = HotspotTransportMode.secureWS.rawValue
+    @AppStorage(UserDefaults.Keys.hotspotLegacyHost) private var hotspotLegacyHost = "172.20.10.1"
+    @AppStorage(UserDefaults.Keys.hotspotLegacyPort) private var hotspotLegacyPort = 8766
+    @AppStorage(UserDefaults.Keys.hotspotDiagnosticsVisible) private var hotspotDiagnosticsVisible = false
+    @State private var isShowingHotspotPairing = false
+    @State private var pairedHotspotCredential = HotspotPairingStore.load()
 
     /// Mirrors `LanguageSettings.selected`; the `onChange` below is what writes
     /// the matching `AppleLanguages` override.
@@ -244,6 +250,8 @@ struct SettingsView: View {
                     }
                 }
 
+                hotspotGPSSection
+
                 Section("Bookmarks") {
                     Text(bookmarkCountText)
                         .foregroundStyle(bookmarks.isEmpty ? .secondary : .primary)
@@ -345,6 +353,7 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 bookmarks = BookmarkStore.load()
+                pairedHotspotCredential = HotspotPairingStore.load()
                 // Confirms the linked file is still where it was, so a file
                 // deleted or moved since the last launch is reported here
                 // rather than only after the next failed write.
@@ -424,11 +433,83 @@ struct SettingsView: View {
                 break
             }
         }
+        .sheet(isPresented: $isShowingHotspotPairing, onDismiss: {
+            pairedHotspotCredential = HotspotPairingStore.load()
+        }) {
+            HotspotPairingScannerView { credential in
+                pairedHotspotCredential = credential
+            }
+        }
         .confirmationDialog("Redownload DDI Files?", isPresented: $showDDIConfirmation, titleVisibility: .visible) {
             Button("Redownload", role: .destructive) { redownloadDDIPressed() }
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("Existing DDI files will be removed before downloading fresh copies.")
+        }
+    }
+
+    // MARK: - Hotspot GPS 傳輸與配對
+
+    @ViewBuilder
+    private var hotspotGPSSection: some View {
+        Section("Hotspot GPS 跟隨傳輸與配對") {
+            Picker("傳輸模式", selection: $hotspotTransportMode) {
+                ForEach(HotspotTransportMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode.rawValue)
+                }
+            }
+
+            if hotspotTransportMode == HotspotTransportMode.secureWS.rawValue {
+                if let paired = pairedHotspotCredential {
+                    HStack {
+                        Text("已配對 iPhone")
+                        Spacer()
+                        Text("\(paired.deviceName) (\(paired.keyID))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Label("尚未掃描 iPhone 的 256-bit 配對金鑰", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Button {
+                    isShowingHotspotPairing = true
+                } label: {
+                    Label(
+                        pairedHotspotCredential == nil ? "掃描 QR Code 或貼上配對碼" : "管理 / 重新配對金鑰",
+                        systemImage: "qrcode.viewfinder"
+                    )
+                }
+            } else {
+                HStack {
+                    Text("iPhone 熱點 IP")
+                    Spacer()
+                    TextField("172.20.10.1", text: $hotspotLegacyHost)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
+                        .keyboardType(.numbersAndPunctuation)
+                        .frame(maxWidth: 160)
+                }
+                HStack {
+                    Text("相容 HTTP Port")
+                    Spacer()
+                    TextField("8766", value: $hotspotLegacyPort, format: .number)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
+                        .keyboardType(.numberPad)
+                        .frame(maxWidth: 100)
+                }
+            }
+
+            Toggle(isOn: $hotspotDiagnosticsVisible) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("顯示延遲診斷面板")
+                    Text("在跟隨控制列顯示資料年齡、RTT、寫入耗時、更新頻率及捨棄統計（不記錄座標）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 

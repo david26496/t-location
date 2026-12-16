@@ -180,154 +180,7 @@ final class LocationSearchCompleter: NSObject, ObservableObject, MKLocalSearchCo
     }
 }
 
-// MARK: - Hotspot GPS Bridge
-
-private struct HotspotGPSPayload: Decodable {
-    let lat: Double
-    let lon: Double
-    let accuracy: Double?
-    let speed: Double?
-    let course: Double?
-    let timestamp: TimeInterval?
-}
-
-@MainActor
-private final class HotspotGPSBridge: ObservableObject {
-    @Published var isFollowing = false
-    @Published var statusText = ""
-    var leadCompensationEnabled = true
-
-    private var pollTask: Task<Void, Never>?
-    private let session: URLSession
-
-    init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 1.5
-        config.timeoutIntervalForResource = 2.0
-        config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
-    }
-
-    private func extrapolatedCoordinate(
-        from base: CLLocationCoordinate2D,
-        payload: HotspotGPSPayload,
-        elapsedSinceFix: TimeInterval
-    ) -> (CLLocationCoordinate2D, Bool) {
-        guard leadCompensationEnabled,
-              let speed = payload.speed, speed >= 1.5,
-              let course = payload.course, course >= 0, course <= 360,
-              let acc = payload.accuracy, acc >= 0, acc <= 25.0 else {
-            return (base, false)
-        }
-
-        // Compensate pipeline latency (~0.45s) plus elapsed time between 1Hz GPS fixes,
-        // strictly capped at 0.90s to avoid overshooting on sudden stops or sharp turns.
-        let lookahead = min(max(0, elapsedSinceFix) + 0.45, 0.90)
-        let distance = speed * lookahead
-        let courseRad = course * .pi / 180.0
-        let metersPerDegLat = 111_320.0
-        let dLat = (distance * cos(courseRad)) / metersPerDegLat
-        let metersPerDegLon = metersPerDegLat * cos(base.latitude * .pi / 180.0)
-        let dLon = abs(metersPerDegLon) > 1e-6 ? (distance * sin(courseRad)) / metersPerDegLon : 0
-
-        let projected = CLLocationCoordinate2D(
-            latitude: base.latitude + dLat,
-            longitude: base.longitude + dLon
-        )
-        if CLLocationCoordinate2DIsValid(projected) {
-            return (projected, true)
-        }
-        return (base, false)
-    }
-
-    func start(host: String = "172.20.10.1", port: Int = 8766, onCoordinate: @escaping (CLLocationCoordinate2D, HotspotGPSPayload) -> Void) {
-        stop()
-        isFollowing = true
-        statusText = "連線 iPhone GPS 中…"
-
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host
-        components.port = port
-        components.path = "/gps"
-        guard let url = components.url else {
-            statusText = "無效的熱點位址"
-            isFollowing = false
-            return
-        }
-
-        pollTask = Task { [weak self] in
-            var lastFixCoord: CLLocationCoordinate2D?
-            var lastFixTimestamp: TimeInterval?
-            var lastFixLocalTime = Date()
-            var lastSentCoord: CLLocationCoordinate2D?
-            var lastSentTime = Date.distantPast
-            while !Task.isCancelled {
-                guard let self, self.isFollowing else { break }
-                do {
-                    let (data, response) = try await self.session.data(from: url)
-                    if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-                        let payload = try JSONDecoder().decode(HotspotGPSPayload.self, from: data)
-                        if let acc = payload.accuracy, acc >= 0, !(payload.lat == 0 && payload.lon == 0) {
-                            let baseCoord = CLLocationCoordinate2D(latitude: payload.lat, longitude: payload.lon)
-                            if CLLocationCoordinate2DIsValid(baseCoord) {
-                                let now = Date()
-                                let isNewFix = lastFixCoord == nil ||
-                                    lastFixCoord!.latitude != baseCoord.latitude ||
-                                    lastFixCoord!.longitude != baseCoord.longitude ||
-                                    (payload.timestamp != nil && payload.timestamp != lastFixTimestamp)
-                                if isNewFix {
-                                    lastFixCoord = baseCoord
-                                    lastFixTimestamp = payload.timestamp
-                                    lastFixLocalTime = now
-                                }
-
-                                let (targetCoord, didCompensate) = self.extrapolatedCoordinate(
-                                    from: baseCoord,
-                                    payload: payload,
-                                    elapsedSinceFix: now.timeIntervalSince(lastFixLocalTime)
-                                )
-
-                                let speedKmh = max(0, (payload.speed ?? -1)) * 3.6
-                                let compTag = didCompensate ? " · 超前補償" : ""
-                                if (payload.speed ?? -1) >= 0 {
-                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm · %.0f km/h%@)", acc, speedKmh, compTag)
-                                } else {
-                                    self.statusText = String(format: "已同步 iPhone GPS (±%.0fm%@)", acc, compTag)
-                                }
-
-                                let moved = lastSentCoord == nil ||
-                                    abs(lastSentCoord!.latitude - targetCoord.latitude) > 1e-7 ||
-                                    abs(lastSentCoord!.longitude - targetCoord.longitude) > 1e-7
-                                if moved || now.timeIntervalSince(lastSentTime) >= 2.0 {
-                                    lastSentCoord = targetCoord
-                                    lastSentTime = now
-                                    onCoordinate(targetCoord, payload)
-                                }
-                            }
-                        } else {
-                            self.statusText = "已連上 iPhone，等待衛星定位…"
-                        }
-                    } else {
-                        self.statusText = "iPhone 回應異常，重試中…"
-                    }
-                } catch is CancellationError {
-                    break
-                } catch {
-                    self.statusText = "無法連上 iPhone（請確認熱點與發送端已開）"
-                }
-                try? await Task.sleep(nanoseconds: 300_000_000)
-            }
-        }
-    }
-
-    func stop() {
-        pollTask?.cancel()
-        pollTask = nil
-        isFollowing = false
-        statusText = ""
-    }
-}
+// Hotspot GPS 核心引擎與傳輸層已獨立模組化於 HotspotGPSEngine.swift 與 HotspotTransportBridge.swift
 
 /// Circular glass/material backing for the floating map buttons. Uses iOS 26's
 /// Liquid Glass when available and falls back to `.ultraThinMaterial` on iOS 17.4+.
@@ -443,11 +296,13 @@ private enum PendingAlert {
 private enum PendingSheet: Identifiable {
     case bookmarks
     case settings
+    case hotspotPairing
 
     var id: Int {
         switch self {
         case .bookmarks: return 0
         case .settings: return 1
+        case .hotspotPairing: return 2
         }
     }
 }
@@ -576,6 +431,11 @@ struct LocationSimulationView: View {
     /// `jitteredCoordinate(around:)` and `startResendLoop(with:)`.
     @AppStorage("naturalGPSDrift") private var naturalGPSDrift = false
     @AppStorage("hotspotLeadCompensation") private var hotspotLeadCompensation = true
+    @AppStorage("keepAliveLocation") private var keepAliveLocation = true
+    @AppStorage(UserDefaults.Keys.hotspotTransportMode) private var hotspotTransportMode = HotspotTransportMode.secureWS.rawValue
+    @AppStorage(UserDefaults.Keys.hotspotLegacyHost) private var hotspotLegacyHost = "172.20.10.1"
+    @AppStorage(UserDefaults.Keys.hotspotLegacyPort) private var hotspotLegacyPort = 8766
+    @AppStorage(UserDefaults.Keys.hotspotDiagnosticsVisible) private var hotspotDiagnosticsVisible = false
 
     @State private var coordinate: CLLocationCoordinate2D?
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
@@ -629,8 +489,18 @@ struct LocationSimulationView: View {
 
     // Current location
     @StateObject private var currentLocationProvider = CurrentLocationProvider()
-    @StateObject private var hotspotBridge = HotspotGPSBridge()
-    @State private var isHotspotSendInFlight = false
+    @ObservedObject private var backgroundLocation = BackgroundLocationManager.shared
+    @StateObject private var hotspotBridge = HotspotTransportBridge { coord, completion in
+        LocationSimulationCommandQueue.shared.async {
+            let code = simulate_location(
+                DeviceConnectionContext.targetIPAddress,
+                coord.latitude,
+                coord.longitude,
+                PairingFileStore.prepareURL().path
+            )
+            completion(code)
+        }
+    }
     /// Guards the one-shot launch centring below so it runs once per app
     /// launch, not every time this view's `.onAppear` fires (e.g. after the
     /// Settings sheet, presented from this same view, is dismissed).
@@ -1313,7 +1183,10 @@ struct LocationSimulationView: View {
         // `onDismiss` is used rather than relying on `.onAppear` firing again,
         // which is a SwiftUI implementation detail this view should not depend
         // on for correctness.
-        .sheet(item: $pendingSheet, onDismiss: loadBookmarks) { sheet in
+        .sheet(item: $pendingSheet, onDismiss: {
+            loadBookmarks()
+            hotspotBridge.refreshPairingStatus()
+        }) { sheet in
             switch sheet {
             case .bookmarks:
                 BookmarksView(bookmarks: $bookmarks) { bookmark in
@@ -1332,6 +1205,10 @@ struct LocationSimulationView: View {
                 }
             case .settings:
                 SettingsView()
+            case .hotspotPairing:
+                HotspotPairingScannerView { _ in
+                    hotspotBridge.refreshPairingStatus()
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .simulateLocationRequested)) { notification in
@@ -1351,6 +1228,7 @@ struct LocationSimulationView: View {
         }
         .onAppear {
             loadBookmarks()
+            hotspotBridge.refreshPairingStatus()
             // A live foreground location session for as long as the map is
             // visible. Without it the only Core Location session in the app is
             // BackgroundLocationManager's, which `clear()` shuts down — leaving
@@ -1410,10 +1288,10 @@ struct LocationSimulationView: View {
     /// actions that are about the *simulation* rather than about the pin.
     @ViewBuilder
     private var pinControls: some View {
-        if hotspotBridge.isFollowing, !hotspotBridge.statusText.isEmpty {
+        if hotspotBridge.syncState != .idle, !hotspotBridge.statusText.isEmpty {
             Text(hotspotBridge.statusText)
                 .font(.caption)
-                .foregroundStyle(.green)
+                .foregroundStyle(hotspotStatusColor)
                 .multilineTextAlignment(.center)
         } else if let statusMessage {
             Text(statusMessage)
@@ -1421,6 +1299,13 @@ struct LocationSimulationView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .transition(.opacity)
+        }
+
+        if hotspotBridge.isFollowing {
+            hotspotBackgroundBanner
+            if hotspotDiagnosticsVisible {
+                hotspotDiagnosticsPanel
+            }
         }
 
         HStack(spacing: 10) {
@@ -1463,6 +1348,16 @@ struct LocationSimulationView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
                 .disabled(!pairingExists || isBusy)
+
+                if resolvedTransportMode == .secureWS && !hotspotBridge.isPaired {
+                    Button {
+                        pendingSheet = .hotspotPairing
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("配對 iPhone 金鑰")
+                }
             }
         }
 
@@ -1471,6 +1366,92 @@ struct LocationSimulationView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var resolvedTransportMode: HotspotTransportMode {
+        HotspotTransportMode(rawValue: hotspotTransportMode) ?? .secureWS
+    }
+
+    private var hotspotStatusColor: Color {
+        switch hotspotBridge.syncState {
+        case .synced:
+            return .green
+        case .receivedPendingApply, .connecting, .waitingForFix:
+            return .blue
+        case .latencyDegraded, .signalDegraded:
+            return .orange
+        case .interrupted, .applyFailed, .stopped:
+            return .red
+        case .idle:
+            return .secondary
+        }
+    }
+
+    @ViewBuilder
+    private var hotspotBackgroundBanner: some View {
+        let summary = backgroundLocation.followBackgroundConditionSummary
+        if !summary.isOptimal {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+                Text(summary.message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                if !keepAliveLocation {
+                    Button("開啟背景") {
+                        keepAliveLocation = true
+                        BackgroundLocationManager.shared.start()
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else if summary.needsAlwaysPrompt {
+                    Button("系統設定") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private var hotspotDiagnosticsPanel: some View {
+        let diag = hotspotBridge.diagnostics
+        let lastSuccessText = diag.lastSuccessAt.map {
+            DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .medium)
+        } ?? "-"
+
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("[\(diag.transportLabel)] \(diag.predictorLabel) · \(diag.latestPowerMode)")
+                .lineLimit(1)
+            Text(String(
+                format: "年齡:%@ms RTT:%@ms 寫入:%@ms 佇列:%@ms | %.1fHz 捨:%d 蓋:%d",
+                diag.fixAgeMs.map(String.init) ?? "-",
+                diag.transportRttMs.map(String.init) ?? "-",
+                diag.applyDurationMs.map(String.init) ?? "-",
+                diag.queueWaitMs.map(String.init) ?? "-",
+                diag.effectiveUpdateHz,
+                diag.droppedOrExpiredCount,
+                diag.replacedInQueueCount
+            ))
+            Text("Seq #\(diag.lastSeq) · 最後成功: \(lastSuccessText)")
+        }
+        .font(.caption2.monospaced())
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
     /// Shows a transient, non-modal message in the bottom control area (above
@@ -1555,35 +1536,43 @@ struct LocationSimulationView: View {
 
     private func startHotspotFollow() {
         guard pairingExists, !isBusy else { return }
+        if resolvedTransportMode == .secureWS && !hotspotBridge.isPaired {
+            pendingSheet = .hotspotPairing
+            return
+        }
+
         stopResendLoop()
         hotspotBridge.leadCompensationEnabled = hotspotLeadCompensation
-        let generation = ResendGeneration.invalidate()
+        ResendGeneration.invalidate()
         LocationSimulationSession.setMaintained(true)
         beginBackgroundTask()
         BackgroundLocationManager.shared.requestStart()
 
-        hotspotBridge.start { coord, _ in
-            self.coordinate = coord
-            self.simulatedCoordinate = coord
-            guard !self.isHotspotSendInFlight else { return }
-            self.isHotspotSendInFlight = true
-            LocationSimulationCommandQueue.shared.async {
-                guard ResendGeneration.isCurrent(generation) else {
-                    DispatchQueue.main.async { self.isHotspotSendInFlight = false }
-                    return
-                }
-                let code = self.locationUpdateCode(for: coord)
-                let outcome = ResendGeneration.record(
-                    code: code,
-                    for: generation,
-                    limit: Self.resendFailureLimit
+        hotspotBridge.start(
+            mode: resolvedTransportMode,
+            legacyHost: hotspotLegacyHost,
+            legacyPort: hotspotLegacyPort,
+            onCoordinateApplied: { coord in
+                // 僅於底層定位寫入真正成功後才更新地圖座標與活躍標記，杜絕假同步
+                self.coordinate = coord
+                self.simulatedCoordinate = coord
+            },
+            onConcludedFailure: { code, streak in
+                self.simulatedCoordinate = nil
+                LocationSimulationSession.setMaintained(false)
+                self.endBackgroundTask()
+                BackgroundLocationManager.shared.requestStop()
+                self.currentLocationProvider.refreshTracking()
+                self.markTunnelDisconnected()
+                LogManager.shared.addErrorLog(
+                    "Hotspot follow stopped after \(streak) consecutive simulation failures (last code \(code))."
                 )
-                DispatchQueue.main.async {
-                    self.isHotspotSendInFlight = false
-                    self.handleResendResult(code, generation: generation, outcome: outcome)
-                }
+                self.presentAlert(.message(
+                    title: String(localized: "Simulation Stopped"),
+                    body: String(localized: "TLocation lost the location-simulation session on this device and could not rebuild it, so hotspot GPS following has stopped. Reconnect LocalDevVPN, then tap Retry before simulating again.")
+                ))
             }
-        }
+        )
     }
 
     private func stopHotspotFollow() {
@@ -1615,6 +1604,7 @@ struct LocationSimulationView: View {
 
     private func clear(onFailure: (() -> Void)? = nil, onCleared: (() -> Void)? = nil) {
         guard pairingExists, !isBusy else { return }
+        hotspotBridge.stop()
         stopResendLoop()
         runLocationCommand(
             errorTitle: String(localized: "Clear Failed"),

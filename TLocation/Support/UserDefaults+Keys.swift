@@ -50,5 +50,13 @@ extension UserDefaults {
         /// Absent (or "system") means follow the device language. See
         /// `LanguageSettings`.
         static let appLanguage = "appLanguage"
+
+        /// 熱點 GPS 傳輸模式（"secure_ws" 或 "legacy_http"）。
+        static let hotspotTransportMode = "hotspotTransportMode"
+        /// 相容 HTTP 8766 模式的手動發送端位址與埠號。
+        static let hotspotLegacyHost = "hotspotLegacyHost"
+        static let hotspotLegacyPort = "hotspotLegacyPort"
+        /// 是否在跟隨模式畫面展開開發者延遲診斷面板。
+        static let hotspotDiagnosticsVisible = "hotspotDiagnosticsVisible"
     }
 }
